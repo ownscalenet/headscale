@@ -1096,8 +1096,8 @@ func TestIssue3371_TaggedNodePastExpirySelfHealsOnReregister(t *testing.T) {
 
 	reloaded, ok := s2.GetNodeByID(nodeID)
 	require.True(t, ok)
-	require.True(t, reloaded.IsExpired(),
-		"precondition: a persisted past expiry survives restart and re-triggers the lockout")
+	require.False(t, reloaded.IsExpired(),
+		"a tagged node's key expiry is off, so a stale past expiry does not lock it out")
 
 	// Re-register (rotating the node key). The stale past expiry must be cleared.
 	reregReq := tailcfg.RegisterRequest{
@@ -1110,8 +1110,8 @@ func TestIssue3371_TaggedNodePastExpirySelfHealsOnReregister(t *testing.T) {
 	require.True(t, healed.IsTagged(), "node stays tagged")
 	require.False(t, healed.IsExpired(),
 		"issue #3371: re-registration must self-heal a tagged node broken by an older version")
-	require.Nil(t, healed.AsStruct().Expiry,
-		"issue #3371: self-healed tagged node must have key-expiry disabled (DB NULL)")
+	require.True(t, healed.KeyExpiryDisabled(),
+		"issue #3371: a tagged node keeps key expiry off")
 	require.Equal(t, nodeID, healed.ID(), "must be the same node")
 }
 
@@ -1123,7 +1123,7 @@ func TestExpiredTaggedNodeRequiresValidPreAuthKey(t *testing.T) {
 			require.NoError(t, err)
 			c := registerForPAKRereg(t, s, pak)
 			past := time.Now().Add(-time.Hour)
-			_, _, err = s.SetNodeExpiry(c.node.ID(), &past)
+			_, _, err = s.ExpireNodeAt(c.node.ID(), past)
 			require.NoError(t, err)
 			nsBefore, rowBefore := c.fields(t)
 			require.Equal(t, past.UnixNano(), nsBefore.Expiry)
@@ -1147,14 +1147,15 @@ func TestExpiredTaggedNodeRequiresValidPreAuthKey(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, c.node.ID(), node.ID())
-			require.False(t, node.Expiry().Valid(), "a valid key disables tagged node expiry")
+			require.True(t, node.KeyExpiryDisabled(), "a valid tagged key turns key expiry off")
+			require.False(t, node.IsExpired(), "a valid key renews the node")
 			current, ok := s.GetNodeByID(c.node.ID())
 			require.True(t, ok)
-			require.False(t, current.Expiry().Valid())
+			require.False(t, current.IsExpired())
 
 			stored, err := s.db.GetNodeByID(c.node.ID())
 			require.NoError(t, err)
-			require.Nil(t, stored.Expiry)
+			require.False(t, stored.IsExpired())
 		})
 	}
 }
@@ -1268,8 +1269,9 @@ func TestTaggedPAKReauthSameKeyPreservesTags(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
-	// tag:admin must be permitted for the admin SetNodeTags call.
-	_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:admin":["admin@"]}}`))
+	// tag:admin must be permitted for the admin SetNodeTags call, and the
+	// key's tag:orig defined for the key to register.
+	_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:admin":["admin@"],"tag:orig":[]}}`))
 	require.NoError(t, err)
 
 	// Reusable tagged key (the shape used by the admin-override integration
@@ -1562,6 +1564,7 @@ func TestExpiredTaggedNodeReauthRetags(t *testing.T) {
 	past := time.Now().Add(-1 * time.Hour)
 	_, ok := s.nodeStore.UpdateNode(first.ID(), func(n *types.Node) {
 		n.Expiry = &past
+		n.KeyExpiryDisabled = false
 	})
 	require.True(t, ok)
 
@@ -1576,8 +1579,8 @@ func TestExpiredTaggedNodeReauthRetags(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"tag:tag2"}, second.Tags().AsSlice(),
 		"an expired (stale logout stamp) tagged node must retag on fresh-key re-auth")
-	require.Nil(t, second.AsStruct().Expiry,
-		"retag must clear a stale expiry: the node is tagged and tagged nodes never expire")
+	require.True(t, second.KeyExpiryDisabled(),
+		"a tagged key turns key expiry off, as on Tailscale SaaS")
 	require.False(t, second.IsExpired(),
 		"a retagged node must not remain expired")
 }
@@ -1588,7 +1591,9 @@ func TestExpiredTaggedNodeReauthRetags(t *testing.T) {
 // is a node property, not tied to the auth key, so re-keying an already-tagged
 // node with a different key must retag it WITHOUT wiping that future expiry.
 // Only a stale PAST expiry is cleared (see TestExpiredTaggedNodeReauthRetags).
-// Symmetric with the same-key relogin path.
+// Symmetric with the same-key relogin path. The login with a tagged key turns
+// key expiry off, as on Tailscale SaaS, so the kept time no longer counts
+// until an admin turns it on again.
 func TestTaggedPAKReauthRetagPreservesFutureAdminExpiry(t *testing.T) {
 	s := newRetagTestState(t)
 
@@ -1605,10 +1610,11 @@ func TestTaggedPAKReauthRetagPreservesFutureAdminExpiry(t *testing.T) {
 	require.NoError(t, err)
 
 	// Admin sets a deliberate future expiry on the tagged node
-	// (`headscale nodes expire`), which SetNodeExpiry permits.
+	// (`headscale nodes expire`), which turns key expiry on.
 	future := time.Now().Add(30 * 24 * time.Hour)
-	_, _, err = s.SetNodeExpiry(first.ID(), &future)
+	expiring, _, err := s.ExpireNodeAt(first.ID(), future)
 	require.NoError(t, err)
+	require.True(t, expiring.IsExpiredAt(future.Add(time.Hour)), "the admin expiry counts before the relogin")
 
 	// Re-key with a different tagged key.
 	key2, err := s.CreatePreAuthKey(nil, false, false, nil, []string{"tag:tag2"})
@@ -1625,6 +1631,8 @@ func TestTaggedPAKReauthRetagPreservesFutureAdminExpiry(t *testing.T) {
 		"a deliberate future admin expiry must survive a different-key retag")
 	require.Equal(t, future.Unix(), second.AsStruct().Expiry.Unix(),
 		"the admin expiry value must be unchanged")
+	require.True(t, second.KeyExpiryDisabled(), "a login with a tagged key turns key expiry off")
+	require.False(t, second.IsExpiredAt(future.Add(time.Hour)), "the kept expiry does not count while key expiry is off")
 }
 
 // newRetagTestState builds a State with an empty policy (tagged-PAK tags need
@@ -2760,7 +2768,7 @@ func TestPAKReregisterRollbackKeepsConcurrentWrites(t *testing.T) {
 					pending = append(pending, expiryDone)
 
 					go func() {
-						_, _, err := s.SetNodeExpiry(b.node.ID(), &expiry)
+						_, _, err := s.ExpireNodeAt(b.node.ID(), expiry)
 						expiryDone <- err
 					}()
 
@@ -3280,7 +3288,7 @@ func TestUserKeyOnTaggedMachine(t *testing.T) {
 				switch mode {
 				case "expired":
 					past := time.Now().Add(-time.Hour)
-					_, _, err = s.SetNodeExpiry(c.node.ID(), &past)
+					_, _, err = s.ExpireNodeAt(c.node.ID(), past)
 					require.NoError(t, err)
 				case "rotated":
 					req.NodeKey = key.NewNode().Public()
@@ -3350,7 +3358,7 @@ func TestPAKWakeRechecksAuthorityAtMutation(t *testing.T) {
 	view, pak := c.lookup(t, guestKey.Key)
 
 	past := time.Now().Add(-time.Hour)
-	_, _, err = s.SetNodeExpiry(c.node.ID(), &past)
+	_, _, err = s.ExpireNodeAt(c.node.ID(), past)
 	require.NoError(t, err)
 
 	beforeCache, beforeDB := c.fields(t)
@@ -3386,7 +3394,7 @@ func TestExpiredNodeSameKeyLoginAsksForNewKey(t *testing.T) {
 
 			c := registerForPAKRereg(t, s, pak)
 			past := time.Now().Add(-time.Hour)
-			_, _, err = s.SetNodeExpiry(c.node.ID(), &past)
+			_, _, err = s.ExpireNodeAt(c.node.ID(), past)
 			require.NoError(t, err)
 
 			beforeCache, beforeDB := c.fields(t)
@@ -3406,4 +3414,69 @@ func TestExpiredNodeSameKeyLoginAsksForNewKey(t *testing.T) {
 			assert.False(t, node.IsExpired())
 		})
 	}
+}
+
+// TestUntaggingReauthStoresNilTags pins that a login which takes a tagged
+// node back stores nil tags, like every other untagging path: a session
+// rendered before the change holds nil, and a fresh one must not see a
+// different empty list.
+func TestUntaggingReauthStoresNilTags(t *testing.T) {
+	dbPath := t.TempDir() + "/headscale.db"
+	cfg := persistTestConfig(dbPath)
+
+	database, err := db.NewHeadscaleDatabase(cfg)
+	require.NoError(t, err)
+
+	user := database.CreateUserForTest("untag-user")
+	node := database.CreateRegisteredNodeForTest(user, "untag-node")
+	machineKey := node.MachineKey
+	nodeKey := node.NodeKey
+	discoKey := node.DiscoKey
+
+	require.NoError(t, database.Close())
+
+	s, err := NewState(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	seeded, ok := s.nodeStore.UpdateNode(node.ID, func(n *types.Node) {
+		n.Tags = []string{"tag:foo"}
+		n.UserID = nil
+		n.User = user
+	})
+	require.True(t, ok)
+	require.True(t, seeded.IsTagged(), "precondition: node must be tagged")
+
+	policy := fmt.Sprintf(`{"tagOwners":{"tag:foo":["%s@"]}}`, user.Name)
+	_, err = s.SetPolicy([]byte(policy))
+	require.NoError(t, err)
+
+	// A login with no requested tags takes the node back as the user's own.
+	regData := &types.RegistrationData{
+		MachineKey: machineKey,
+		NodeKey:    nodeKey,
+		DiscoKey:   discoKey,
+		Hostname:   "untag-node",
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "untag-node"},
+	}
+
+	authID := types.MustAuthID()
+	require.NoError(t, s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(regData)))
+
+	finalNode, _, err := s.HandleNodeFromAuthPath(
+		authID,
+		types.UserID(user.ID),
+		nil,
+		util.RegisterMethodOIDC,
+	)
+	require.NoError(t, err)
+	require.True(t, finalNode.Valid())
+
+	require.False(t, finalNode.IsTagged(), "the login must take the node back")
+	require.Nil(t, finalNode.AsStruct().Tags,
+		"an untagging reauth must store nil tags, as every other untagging path does")
+
+	stored, ok := s.GetNodeByID(node.ID)
+	require.True(t, ok)
+	require.Nil(t, stored.AsStruct().Tags, "the stored node must carry nil tags")
 }

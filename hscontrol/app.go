@@ -52,6 +52,7 @@ import (
 	"github.com/sasha-s/go-deadlock"
 	"golang.org/x/sync/errgroup"
 	"tailscale.com/envknob"
+	"tailscale.com/net/memnet"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
@@ -65,8 +66,6 @@ var (
 	errEmptyInitialDERPMap = errors.New(
 		"initial DERPMap is empty, Headscale requires at least one entry",
 	)
-	errTailSQLDatabase = errors.New("tailsql only supports sqlite")
-	errTailSQLAuthKey  = errors.New("tailsql requires TS_AUTHKEY to be set")
 )
 
 var (
@@ -117,9 +116,6 @@ type Headscale struct {
 var (
 	profilingEnabled = envknob.Bool("HEADSCALE_DEBUG_PROFILING_ENABLED")
 	profilingPath    = envknob.String("HEADSCALE_DEBUG_PROFILING_PATH")
-	tailsqlEnabled   = envknob.Bool("HEADSCALE_DEBUG_TAILSQL_ENABLED")
-	tailsqlStateDir  = envknob.String("HEADSCALE_DEBUG_TAILSQL_STATE_DIR")
-	tailsqlTSKey     = envknob.String("TS_AUTHKEY")
 	dumpConfig       = envknob.Bool("HEADSCALE_DEBUG_DUMP_CONFIG")
 )
 
@@ -324,10 +320,13 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 
 	lastExpiryCheck := time.Unix(0, 0)
 
+	var refreshes sync.WaitGroup
+	defer refreshes.Wait()
+
 	if h.cfg.DERP.AutoUpdate && h.cfg.DERP.UpdateFrequency != 0 {
 		// A refresh retries for minutes when a source is unreachable; the
 		// tasks below must not wait for it.
-		go h.refreshDERPMap(ctx)
+		refreshes.Go(func() { h.refreshDERPMap(ctx) })
 	}
 
 	var extraRecordsUpdate <-chan []tailcfg.DNSRecord
@@ -388,6 +387,13 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 				log.Info().Int("count", reaped).Msg("reaped revoked pre-auth keys")
 			}
 
+			reapedClients, err := h.state.DestroyRevokedOAuthClientsBefore(cutoff)
+			if err != nil {
+				log.Error().Err(err).Msg("reaping revoked oauth clients")
+			} else if reapedClients > 0 {
+				log.Info().Int64("count", reapedClients).Msg("reaped revoked oauth clients")
+			}
+
 		case <-accessTokenTicker.C:
 			reaped, err := h.state.DeleteExpiredAccessTokens(time.Now())
 			if err != nil {
@@ -442,16 +448,22 @@ func (h *Headscale) refreshDERPMap(ctx context.Context) {
 		case <-ticker.C:
 		}
 
+		// select picks either when both are ready; Serve waits for this
+		// goroutine, so a cancelled refresh must not start another fetch.
+		if ctx.Err() != nil {
+			return
+		}
+
 		log.Info().Msg("fetching DERPMap updates")
 
-		derpMap, err := backoff.Retry(ctx, func() (*tailcfg.DERPMap, error) { //nolint:contextcheck
-			derpMap, err := derp.GetDERPMap(h.cfg.DERP, h.cfg.DERPShuffleSeed())
+		derpMap, err := backoff.Retry(ctx, func() (*tailcfg.DERPMap, error) {
+			derpMap, err := derp.GetDERPMap(ctx, h.cfg.DERP, h.cfg.DERPShuffleSeed())
 			if err != nil {
 				return nil, err
 			}
 
 			if h.cfg.DERP.Server.Enabled && h.cfg.DERP.Server.AutomaticallyAddEmbeddedDerpRegion {
-				region, err := h.DERPServer.GenerateRegion()
+				region, err := h.DERPServer.GenerateRegion() //nolint:contextcheck // only a debug DNS lookup uses a context
 				if err != nil {
 					return nil, fmt.Errorf("generating embedded DERP region: %w", err)
 				}
@@ -588,16 +600,6 @@ func (h *Headscale) Serve(ctx context.Context) error {
 
 	capver.CanOldCodeBeCleanedUp()
 
-	if tailsqlEnabled {
-		if !h.cfg.Database.IsSQLite() {
-			return fmt.Errorf("%w, got %q", errTailSQLDatabase, h.cfg.Database.Type)
-		}
-
-		if tailsqlTSKey == "" {
-			return errTailSQLAuthKey
-		}
-	}
-
 	if profilingEnabled {
 		if profilingPath != "" {
 			err = os.MkdirAll(profilingPath, os.ModePerm)
@@ -637,6 +639,15 @@ func (h *Headscale) Serve(ctx context.Context) error {
 	h.mapBatcher.Start()
 	defer h.mapBatcher.Close()
 
+	// The scheduled tasks log, feed the batcher and touch the state: they end
+	// before the batcher closes and before Serve returns, on every path.
+	var tasks sync.WaitGroup
+
+	defer func() {
+		cancel()
+		tasks.Wait()
+	}()
+
 	if h.cfg.DERP.Server.Enabled {
 		// When embedded DERP is enabled we always need a STUN server
 		if h.cfg.DERP.Server.STUNAddr == "" {
@@ -653,7 +664,7 @@ func (h *Headscale) Serve(ctx context.Context) error {
 
 	// Start on the sources that loaded; only a map with no region at all,
 	// after the embedded region and the policy's derpMap, is fatal.
-	derpMap, derpErr := derp.GetDERPMap(h.cfg.DERP, h.cfg.DERPShuffleSeed()) //nolint:contextcheck // startup fetch, bounded by its HTTP client
+	derpMap, derpErr := derp.GetDERPMap(ctx, h.cfg.DERP, h.cfg.DERPShuffleSeed())
 	if derpErr != nil {
 		log.Warn().Err(derpErr).Msg("skipping DERP map sources that failed to load")
 	}
@@ -692,7 +703,11 @@ func (h *Headscale) Serve(ctx context.Context) error {
 
 		h.cfg.SetExtraRecords(h.extraRecordMan.Records())
 
-		go h.extraRecordMan.Run() //nolint:contextcheck // stopped by Close
+		// Deferred before Close, so it waits for Run to see Close.
+		var watcher sync.WaitGroup
+		defer watcher.Wait()
+
+		watcher.Go(h.extraRecordMan.Run) //nolint:contextcheck // stopped by Close
 		defer h.extraRecordMan.Close()
 	}
 
@@ -701,7 +716,7 @@ func (h *Headscale) Serve(ctx context.Context) error {
 
 	// Start all scheduled tasks, e.g. expiring nodes, derp updates and
 	// records updates
-	go h.scheduledTasks(ctx)
+	tasks.Go(func() { h.scheduledTasks(ctx) })
 
 	//
 	//
@@ -901,13 +916,37 @@ func (h *Headscale) Serve(ctx context.Context) error {
 
 	var tailsqlCancel context.CancelFunc
 
-	if tailsqlEnabled {
+	if h.cfg.TailSQL.Enabled {
+		// Embedded nodes reach control in memory: no port, and no TLS or
+		// proxy between them and the server. Noise encrypts the stream.
+		var controlNet memnet.Network
+
+		controlLn, err := controlNet.Listen("tcp", embeddedControlAddr)
+		if err != nil {
+			return fmt.Errorf("embedded control listener: %w", err)
+		}
+
+		errorGroup.Go(func() error { return httpServer.Serve(controlLn) })
+
+		dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == embeddedControlAddr {
+				return controlNet.Dial(ctx, network, addr)
+			}
+
+			return new(net.Dialer).DialContext(ctx, network, addr)
+		}
+
 		var tailsqlCtx context.Context
 
 		tailsqlCtx, tailsqlCancel = context.WithCancel(ctx)
 
 		errorGroup.Go(func() error {
-			return runTailSQLService(tailsqlCtx, util.TSLogfWrapper(), tailsqlStateDir, h.cfg.SQLitePath())
+			err := runTailSQLService(tailsqlCtx, h.state, dial, "http://"+embeddedControlAddr, h.cfg.AbsPath(h.cfg.TailSQL.StateDir), h.cfg.SQLitePath())
+			if err != nil {
+				log.Error().Err(err).Msg("tailsql stopped")
+			}
+
+			return nil
 		})
 	}
 
@@ -954,6 +993,11 @@ func (h *Headscale) Serve(ctx context.Context) error {
 					Msg("shutting down gracefully")
 
 				h.ephemeralGC.Close()
+
+				// Before the shutdown clock starts: the servers' grace period
+				// is theirs alone.
+				info("waiting for scheduled tasks")
+				tasks.Wait()
 
 				// Gracefully shut down servers
 				shutdownCtx, cancel := context.WithTimeout(
