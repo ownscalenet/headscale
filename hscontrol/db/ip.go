@@ -337,6 +337,8 @@ func isTailscaleReservedIP(ip netip.Addr) bool {
 // it will be added.
 // If a prefix type has been removed (IPv4 or IPv6), it
 // will remove the IPs in that family from the node.
+//
+// TODO(0.33): remove with /api/v1, the only caller of State.BackfillNodeIPs.
 func (db *HSDatabase) BackfillNodeIPs(i *IPAllocator) ([]string, error) {
 	var (
 		err error
@@ -414,6 +416,16 @@ func (db *HSDatabase) BackfillNodeIPs(i *IPAllocator) ([]string, error) {
 	})
 
 	return ret, err
+}
+
+// InUseForTesting reports whether ip is handed out.
+func (i *IPAllocator) InUseForTesting(ip netip.Addr) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	set, err := i.usedIPs.IPSet()
+
+	return err == nil && set.Contains(ip)
 }
 
 func (i *IPAllocator) FreeIPs(ips []netip.Addr) {
